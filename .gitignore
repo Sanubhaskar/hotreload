@@ -1,0 +1,9 @@
+# binaries
+server
+
+# editor temp files
+*.swp
+*.save
+
+# OS junk
+.DS_Store
