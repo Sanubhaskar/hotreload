@@ -7,9 +7,12 @@ import (
         "os/exec"
         "strings"
         "path/filepath"
+        "time"
 	"github.com/fsnotify/fsnotify"
 )
 var serverCmd *exec.Cmd
+var lastStartTime := time.Now()
+var minRuntime := 2 * time.Second
 func buildProject(buildCommand string, logger *slog.Logger) bool {
 	logger.Info("building project")
 	cmd := exec.Command("sh", "-c", buildCommand)
@@ -32,6 +35,7 @@ func startServer(runCommand string, logger *slog.Logger) {
 	if err != nil {
 		logger.Error("failed to start server", "error", err)
 	}
+	lastStartTime = time.Now()
 }
 func stopServer(logger *slog.Logger) {
 	if serverCmd != nil && serverCmd.Process != nil {
@@ -81,41 +85,61 @@ func main() {
 	if buildProject(*build, logger) {
 	startServer(*run, logger)
 	}
+	var debounceTimer *time.Timer
+        debounceDuration := 500 * time.Millisecond
 	for {
 		select {
 		case event := <-watcher.Events:
 
-    // only react to write or create
-    if event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
-        continue
-    }
+	if event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+		continue
+	}
 
-    // ignore git activity
-    if strings.Contains(event.Name, ".git") {
-        continue
-    }
+	if strings.Contains(event.Name, ".git") {
+		continue
+	}
 
-    // ignore go build temporary files
-    if strings.Contains(event.Name, "server-go-tmp") {
-        continue
-    }
+	if strings.Contains(event.Name, ".swp") {
+		continue
+	}
 
-    // ignore the compiled binary
-    if event.Name == "./server" {
-        continue
-    }
+	if strings.Contains(event.Name, "server-go-tmp") {
+		continue
+	}
 
-    logger.Info("file event detected",
-        "file", event.Name,
-        "type", event.Op)
+	if strings.HasSuffix(event.Name, "server") {
+		continue
+	}
+	// if a new directory is created, start watching it
+        if event.Op&fsnotify.Create != 0 {
+	info, err := os.Stat(event.Name)
+	if err == nil && info.IsDir() {
+		logger.Info("new directory detected, adding watcher", "path", event.Name)
+		watcher.Add(event.Name)
+	}
+}
+	logger.Info("file event detected",
+		"file", event.Name,
+		"type", event.Op)
 
-    stopServer(logger)
+	// debounce logic
+	if debounceTimer != nil {
+		debounceTimer.Stop()
+	}
 
-    success := buildProject(*build, logger)
+	debounceTimer = time.AfterFunc(debounceDuration, func() {
+		stopServer(logger)
 
-    if success {
-        startServer(*run, logger)
-    }
+		success := buildProject(*build, logger)
+
+		if success {
+		if time.Since(lastStartTime) < minRuntime {
+	logger.Warn("server exited too quickly, delaying restart")
+	time.Sleep(2 * time.Second)
+}
+			startServer(*run, logger)
+		}
+	})
 		case err := <-watcher.Errors:
 			logger.Error("watcher error", "error", err)
 		}
